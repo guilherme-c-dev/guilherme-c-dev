@@ -2,7 +2,9 @@
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape
@@ -17,16 +19,44 @@ def count_commits():
         raise RuntimeError("Missing COMMIT_ACTIVITY_TOKEN; keeping previous badge.")
     today = datetime.now(timezone.utc).date()
     start = today - timedelta(days=364)
-    q = f"author:{USERNAME} author-date:{start.isoformat()}..{today.isoformat()}"
-    url = "https://api.github.com/search/commits?" + urlencode({"q": q, "per_page": 1})
-    req = Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "Golden-Legacy-Profile", "X-GitHub-Api-Version": "2022-11-28"})
-    # Only the aggregate count is retained; no repository details are published.
-    with urlopen(req, timeout=30) as response:
-        data = json.load(response)
-    count = data.get("total_count")
-    if data.get("incomplete_results") is not False or type(count) is not int or count < 0:
-        raise RuntimeError("GitHub returned incomplete or invalid data; keeping previous badge.")
-    return count
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "Golden-Legacy-Profile", "X-GitHub-Api-Version": "2022-11-28"}
+    requests_left = 12
+
+    def count_range(first, last):
+        nonlocal requests_left
+        q = f"author:{USERNAME} author-date:{first.isoformat()}..{last.isoformat()}"
+        url = "https://api.github.com/search/commits?" + urlencode({"q": q, "per_page": 1})
+        for attempt in range(2):
+            if requests_left <= 0:
+                raise RuntimeError("Commit search retry budget exhausted; keeping previous badges.")
+            requests_left -= 1
+            try:
+                with urlopen(Request(url, headers=headers), timeout=15) as response:
+                    data = json.load(response)
+            except HTTPError as exc:
+                if exc.code not in (500, 502, 503, 504) or attempt == 1:
+                    raise
+                print(f"Commit search HTTP {exc.code}; retrying.")
+            except (URLError, TimeoutError, ValueError) as exc:
+                if attempt == 1:
+                    raise RuntimeError("Commit search request or response failed; keeping previous badges.") from exc
+                print(f"Commit search {type(exc).__name__}; retrying.")
+            else:
+                count = data.get("total_count") if isinstance(data, dict) else None
+                incomplete = data.get("incomplete_results") if isinstance(data, dict) else None
+                if incomplete is False and type(count) is int and count >= 0:
+                    return count
+                print(f"Commit search {first}..{last}: incomplete_results={incomplete is True}, valid_count={type(count) is int and count >= 0}.")
+                if attempt == 1:
+                    if incomplete is True and first < last:
+                        # Non-overlapping date ranges preserve the original search semantics.
+                        midpoint = first + (last - first) // 2
+                        return count_range(first, midpoint) + count_range(midpoint + timedelta(days=1), last)
+                    raise RuntimeError("GitHub returned incomplete or invalid data; keeping previous badges.")
+            time.sleep(2)
+        raise RuntimeError("Commit search failed; keeping previous badges.")
+
+    return count_range(start, today)
 
 
 def render(count=None):
